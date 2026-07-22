@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import json
 import os
 import shutil
 import sys
@@ -19,6 +20,7 @@ from collections import deque
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
 VENDOR_ROOT = REPO_ROOT / "vendor" / "py-soulseek-lib"
 if not (VENDOR_ROOT / "pynicotine" / "pynicotine.py").is_file():
     print(
@@ -31,6 +33,38 @@ sys.path.insert(0, str(VENDOR_ROOT))
 from pynicotine.config import config  # noqa: E402
 from pynicotine.logfacility import log  # noqa: E402
 from pynicotine.pynicotine import NicotineCore  # noqa: E402
+from pynicotine.slskmessages import UserStatus  # noqa: E402
+
+# region agent log
+_DEBUG_LOG_PATH = REPO_ROOT / ".cursor" / "debug-e9fb1c.log"
+
+
+def _agent_debug_ndjson(
+    hypothesis_id: str,
+    location: str,
+    message: str,
+    data: dict,
+    run_id: str = "post-fix",
+) -> None:
+    payload = {
+        "sessionId": "e9fb1c",
+        "runId": run_id,
+        "hypothesisId": hypothesis_id,
+        "location": location,
+        "message": message,
+        "data": data,
+        "timestamp": int(time.time() * 1000),
+    }
+    try:
+        _DEBUG_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as df:
+            df.write(json.dumps(payload, default=str) + "\n")
+    except OSError:
+        pass
+
+
+# endregion
+
 
 AUDIO_EXTENSIONS = (
     ".mp3",
@@ -41,6 +75,23 @@ AUDIO_EXTENSIONS = (
     ".opus",
     ".wav",
 )
+
+
+def _normalize_extension(ext: str) -> str:
+    ext = ext.strip().lower()
+    if not ext.startswith("."):
+        ext = f".{ext}"
+    return ext
+
+
+def _parse_extension(value: str) -> str:
+    ext = _normalize_extension(value)
+    if ext not in AUDIO_EXTENSIONS:
+        allowed = ", ".join(AUDIO_EXTENSIONS)
+        raise argparse.ArgumentTypeError(
+            f"unsupported extension {ext!r}; choose from: {allowed}"
+        )
+    return ext
 
 
 def _prepare_config(
@@ -57,7 +108,8 @@ def _prepare_config(
     if not template.is_file():
         raise FileNotFoundError(f"Missing template {template}")
     shutil.copy(template, config_path)
-    parser = configparser.ConfigParser()
+    # H1: default BasicInterpolation treats '%' in values as interpolation (e.g. %(ref)s).
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(config_path)
     parser["server"]["login"] = login
     parser["server"]["passw"] = password
@@ -80,6 +132,7 @@ class SoulseekSpike:
     def __init__(
         self,
         *,
+        extensions: tuple[str, ...],
         min_speed: int,
         min_bitrate: int,
         max_bitrate: int,
@@ -93,6 +146,7 @@ class SoulseekSpike:
         self._boot = threading.Event()
         self._connect_ok = False
 
+        self._extensions = extensions
         self._min_speed = min_speed
         self._min_bitrate = min_bitrate
         self._max_bitrate = max_bitrate
@@ -128,7 +182,7 @@ class SoulseekSpike:
         for song in msg.list:
             _code, relpath, size, _ext, attrs = song
             lower = relpath.lower()
-            if not lower.endswith(AUDIO_EXTENSIONS):
+            if not lower.endswith(self._extensions):
                 continue
             br = attrs.get("0")
             if br is not None and (br < self._min_bitrate or br > self._max_bitrate):
@@ -200,6 +254,22 @@ def _fmt_row(i: int, r: dict) -> str:
     return f"{i:4}  {r['user'][:18]:18}  {sz_s:>8}  {br_s:>7}  {r['file']}"
 
 
+def _wait_peer_status_for_download(core: NicotineCore, username: str, timeout: float) -> bool:
+    """Block until the Soulseek server reports peer status, or fail if offline / timeout.
+
+    Nicotine's get_file() treats a peer not yet present in user_statuses as logged off
+    (race with async watch_user / GetUserStatus handling on the network thread).
+    """
+    deadline = time.monotonic() + timeout
+    core.watch_user(username, force_update=True)
+    while time.monotonic() < deadline:
+        st = core.user_statuses.get(username)
+        if st is not None:
+            return st != UserStatus.OFFLINE
+        time.sleep(0.05)
+    return False
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Soulseek search/download spike")
     p.add_argument("query", help='Search string, e.g. "Artist Title"')
@@ -223,10 +293,26 @@ def main() -> None:
     p.add_argument("--search-seconds", type=float, default=15.0)
     p.add_argument("--login-timeout", type=float, default=45.0)
     p.add_argument("--download-timeout", type=float, default=600.0)
+    p.add_argument(
+        "--peer-status-timeout",
+        type=float,
+        default=20.0,
+        help="Max seconds to wait for server-reported peer status before QueueUpload",
+    )
     p.add_argument("--min-speed", type=int, default=32768, help="Min peer upload speed (bytes/s)")
     p.add_argument("--min-bitrate", type=int, default=64)
     p.add_argument("--max-bitrate", type=int, default=320)
     p.add_argument("--max-results", type=int, default=200)
+    p.add_argument(
+        "--extension",
+        type=_parse_extension,
+        default=None,
+        metavar="EXT",
+        help=(
+            "Only list files with this extension "
+            f"({', '.join(AUDIO_EXTENSIONS)}); leading dot optional"
+        ),
+    )
     p.add_argument("--login", default=None, help="Override SOULSEEK_LOGIN")
     p.add_argument("--password", default=None, help="Override SOULSEEK_PASSWORD")
     args = p.parse_args()
@@ -258,7 +344,9 @@ def main() -> None:
         )
         sys.exit(1)
 
+    extensions = AUDIO_EXTENSIONS if args.extension is None else (args.extension,)
     app = SoulseekSpike(
+        extensions=extensions,
         min_speed=args.min_speed,
         min_bitrate=args.min_bitrate,
         max_bitrate=args.max_bitrate,
@@ -327,9 +415,68 @@ def main() -> None:
         f"Downloading row {idx}: {choice['file']!r} from {choice['user']!r} → {dest}",
         flush=True,
     )
+    core = app._core
+    peer = choice["user"]
+    if not _wait_peer_status_for_download(core, peer, args.peer_status_timeout):
+        print(
+            f"Peer {peer!r} is offline, or the server did not report status within "
+            f"{args.peer_status_timeout}s (try increasing --peer-status-timeout).",
+            file=sys.stderr,
+        )
+        app.quit()
+        net_thread.join(timeout=5)
+        sys.exit(1)
+    # region agent log
+    in_statuses = peer in core.user_statuses
+    status_val = core.user_statuses.get(peer)
+    _agent_debug_ndjson(
+        "H1",
+        "spike_soulseek.py:pre_download",
+        "peer presence in user_statuses before get_file",
+        {
+            "peer": peer,
+            "in_user_statuses": in_statuses,
+            "user_status": status_val,
+            "watched": peer in core.watched_users,
+        },
+    )
+    _agent_debug_ndjson(
+        "H2",
+        "spike_soulseek.py:pre_download",
+        "session logged_in before get_file",
+        {"logged_in": bool(core.logged_in)},
+    )
+    _agent_debug_ndjson(
+        "H3",
+        "spike_soulseek.py:pre_download",
+        "peer considered offline before get_file",
+        {
+            "offline": (status_val == UserStatus.OFFLINE) if status_val is not None else None,
+        },
+    )
+    # endregion
     transfer = app.download_file(
         choice["user"], choice["file"], dest, size=choice["size"] or 0
     )
+    # region agent log
+    _agent_debug_ndjson(
+        "H1",
+        "spike_soulseek.py:post_download",
+        "transfer status immediately after get_file",
+        {"status": getattr(transfer, "status", None), "peer": peer},
+    )
+    time.sleep(0.25)
+    _agent_debug_ndjson(
+        "H1",
+        "spike_soulseek.py:post_download_delayed",
+        "peer user_statuses after short delay (network thread may catch up)",
+        {
+            "peer": peer,
+            "in_user_statuses": peer in core.user_statuses,
+            "user_status": core.user_statuses.get(peer),
+        },
+    )
+    # endregion
     if transfer is None:
         print("Download not started (already queued or duplicate).", file=sys.stderr)
         app.quit()

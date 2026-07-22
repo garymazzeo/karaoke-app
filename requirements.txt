@@ -1,2 +1,14 @@
 # Soulseek client stack (py-soulseek-lib / Nicotine core)
 semidbm>=0.5.1
+
+# Local karaoke pipeline (Demucs -> LRCLIB -> WhisperX -> MoviePy).
+# torch is a transitive dep of demucs/whisperx but pinned here to make Apple Silicon
+# wheel selection explicit. soundfile: torchaudio WAV encode/decode backend
+# (demucs save_audio needs it).
+soundfile>=0.12.1
+demucs>=4.0.1
+whisperx>=3.3.0
+moviepy>=2.0.0
+Pillow>=10.0.0
+torch>=2.1.0
+numpy>=1.24.0
